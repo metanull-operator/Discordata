@@ -1,8 +1,8 @@
 """Shared fixtures for the Discordata test suite.
 
 discordata.py reads its configuration from environment variables when it is
-imported, and refuses to import without WEBHOOK_SECRET and DISCORD_WEBHOOK_URL.
-The variables are set here, before any test module imports the app.
+imported, and refuses to import without WEBHOOK_SECRET
+and DISCORD_WEBHOOK_URL. Both are set here, before any test module imports it.
 """
 
 import hashlib
@@ -27,6 +27,17 @@ for _key, _value in TEST_ENV.items():
 
 import discordata  # noqa: E402  (must come after the environment is set)
 
+# The signature from the Safe wallet that prompted EIP-1271 support (mainnet Safe 1.4.1).
+SAFE_ADDRESS = "0x79bE272CDf0d15C7F27891229b14E7C5EcfaA269"
+SAFE_OWNER = "0x394070A6D1cB8E1848321cF20b7b7A640D39A5FC"
+SAFE_MESSAGE = "I/we agree to the Terms of Service of the SSV Network published on ssv.network (FA4GA7)"
+SAFE_SIGNATURE = (
+    "0x4aa11fa30f43f273b7308b4018dad1b02f7f8c2253f0c238f789454cd46dd425"
+    "621f655027bee843f4a60c1989060c9d9d9ac3a8303f6a9a9db2489c7946fe881b"
+)
+# Safe 1.4.1 domainSeparator() for SAFE_ADDRESS on chain 1.
+SAFE_DOMAIN_SEPARATOR = "0x5cf48034454d8bda0b292c525d1a34064fd59644022627c61a82b383b996500c"
+
 
 def sign(body: bytes, secret: str = TEST_ENV["WEBHOOK_SECRET"]) -> str:
     """Return the x-payload-digest value Sumsub would send for this body."""
@@ -35,12 +46,16 @@ def sign(body: bytes, secret: str = TEST_ENV["WEBHOOK_SECRET"]) -> str:
 
 @pytest.fixture
 def app_module(monkeypatch):
-    """The discordata module, with its secrets pinned to known test values."""
+    """The discordata module, with its secrets and settings pinned to known test values."""
     monkeypatch.setattr(discordata, "WEBHOOK_SECRET", TEST_ENV["WEBHOOK_SECRET"])
     monkeypatch.setattr(discordata, "DISCORD_WEBHOOK_URL", TEST_ENV["DISCORD_WEBHOOK_URL"])
     monkeypatch.setattr(discordata, "SUMSUB_SECRET_KEY", TEST_ENV["SUMSUB_SECRET_KEY"])
     monkeypatch.setattr(discordata, "SUMSUB_APP_TOKEN", TEST_ENV["SUMSUB_APP_TOKEN"])
     monkeypatch.setattr(discordata, "allowed_ips", [ipaddress.ip_network("0.0.0.0/0")])
+    monkeypatch.setattr(discordata, "signature_message", SAFE_MESSAGE)
+    monkeypatch.setattr(discordata, "eth_rpc_url", None)
+    monkeypatch.setattr(discordata, "contract_wallet_policy", "strict")
+    monkeypatch.setattr(discordata, "acceptable_risk_score", 20)
     discordata.app.config.update(TESTING=True)
     return discordata
 
@@ -96,8 +111,7 @@ def reviewed_green():
     }
 
 
-@pytest.fixture
-def applicant_data():
+def make_applicant_data(wallet_address, signature, program="voProgramParticipant"):
     """Applicant data as returned by the Sumsub /resources/applicants/{id}/one API."""
     return {
         "id": "5cb56e8e0a975a35f333cb83",
@@ -106,9 +120,26 @@ def applicant_data():
             {
                 "id": "web3Identity",
                 "sections": {
-                    "identity": {"items": {"walletAddress": {"value": "0xABCDEF0123456789"}}},
-                    "proofOfOwnership": {"items": {"signatureHash": {"value": "0xSIGNATURE"}}},
+                    "identity": {"items": {"walletAddress": {"value": wallet_address}}},
+                    "program": {"items": {"programParticipation": {"value": program}}},
+                    "proofOfOwnership": {"items": {"signatureHash": {"value": signature}}},
                 },
             },
         ],
     }
+
+
+@pytest.fixture
+def eoa():
+    """A throwaway EOA key and its personal_sign signature of SAFE_MESSAGE."""
+    from eth_account import Account
+    from eth_account.messages import encode_defunct
+
+    account = Account.from_key("0x" + "11" * 32)
+    signed = Account.sign_message(encode_defunct(text=SAFE_MESSAGE), private_key=account.key)
+    return {"address": account.address, "signature": "0x" + bytes(signed.signature).hex(), "key": account.key}
+
+
+@pytest.fixture
+def applicant_data(eoa):
+    return make_applicant_data(eoa["address"], eoa["signature"])

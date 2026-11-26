@@ -38,6 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # 3.12 is what the Dockerfile runs in production.
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v5
@@ -99,6 +100,8 @@ jobs:
             -v "$RUNNER_TEMP/certs:/certs:ro" \
             -e WEBHOOK_SECRET="$SECRET" \
             -e DISCORD_WEBHOOK_URL=https://discord.invalid/api/webhooks/ci \
+            -e SIGNATURE_MESSAGE="CI test message" \
+            -e ETH_RPC_URL=https://rpc.invalid/ \
             "$IMAGE"
           for i in $(seq 1 30); do
             if curl -sk -o /dev/null "$BASE_URL/webhook"; then
@@ -135,6 +138,9 @@ jobs:
           echo "$headers" | grep -qi '^strict-transport-security:'
           echo "$headers" | grep -qi '^content-security-policy:'
           echo "$headers" | grep -qi '^server: gunicorn'
+
+          # The image must have the signature verification dependencies.
+          docker exec discordata python -c "import signature_verification, eth_account, eth_abi, eth_utils"
 
       - name: Container logs
         if: always()

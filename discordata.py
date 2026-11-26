@@ -10,7 +10,13 @@ import ipaddress
 import logging
 import time
 import argparse
+import threading
+import random
+import string
+
 from gunicorn.app.base import BaseApplication
+
+import signature_verification
 
 HMAC_HEADER_NAME = 'x-payload-digest'
 SUMSUB_BASE_URL = "https://api.sumsub.com"
@@ -23,19 +29,39 @@ ALLOWED_EVENT_TYPES = [
 ]
 
 ALLOWED_REVIEW_ANSWERS = [
-    "GREEN"
+    "GREEN",
+    "RED"
 ]
+
+PROGRAM_PARTICIPATION_LOOKUP = {
+    "grantsProgramParticipant": "Grants Program",
+    "voProgramParticipant": "Verified Operator Program",
+    "serviceProviderParticipant": "Service Provider",
+    "communityProgramParticipant": "Community Program (CAP, Divers)",
+    "otherParticipant": "Other"
+}
 
 app = Flask(__name__)
 Talisman(app)  # Adds HTTPS and security headers
 
-# Configure logging. LOG_LEVEL is read from the environment at import time so
-# the level also applies when the app is loaded directly by a WSGI server
-# (e.g. `gunicorn discordata:app`). The --log-level flag can override it.
-LOG_LEVEL = os.environ.get('LOG_LEVEL', 'INFO').upper()
-logging.basicConfig(level=LOG_LEVEL)
+# Configuration is read from environment variables at import time, so it also applies when a WSGI
+# server loads the app directly (e.g. `gunicorn discordata:app`). Command-line flags, parsed only
+# when discordata.py is run as a script (see parse_args() and __main__), override these values.
+log_level = os.environ.get('LOG_LEVEL', 'INFO').upper()
+LOG_LEVEL = log_level
+signature_message = os.environ.get('SIGNATURE_MESSAGE') or None
+eth_rpc_url = os.environ.get('ETH_RPC_URL') or None
+# Checked here, at startup: an unknown policy would otherwise make every signature check fail later.
+contract_wallet_policy = signature_verification.normalise_policy(
+    os.environ.get('CONTRACT_WALLET_POLICY', signature_verification.DEFAULT_POLICY))
+acceptable_risk_score = int(os.environ.get('ACCEPTABLE_RISK_SCORE', 20))
+polling_max_retries = int(os.environ.get('POLLING_MAX_RETRIES', 10))
+polling_delay = int(os.environ.get('POLLING_DELAY', 5))
+
+# Configure logging
+logging.basicConfig(level=log_level)
 logger = logging.getLogger('werkzeug')  # Get the default Flask logger
-logger.setLevel(LOG_LEVEL)
+logger.setLevel(log_level)
 
 # Get secrets from environment variables
 WEBHOOK_SECRET = os.environ.get('WEBHOOK_SECRET')
@@ -85,10 +111,15 @@ def limit_remote_addr():
         abort(403, description="Forbidden: Access is denied.")
 
 
+def generate_unique_id(length=20):
+    """Generate a unique ID similar to the examples."""
+    characters = string.ascii_lowercase + string.digits  # Lowercase letters and digits
+    return ''.join(random.choices(characters, k=length))
+
+
 @app.route('/webhook', methods=['POST'])
 def webhook_listener():
     """Endpoint to receive webhook data."""
-    # Log the incoming request details
     logger.info(f"Received request from {request.remote_addr}")
     logger.debug(f"Headers: {request.headers}")
     logger.debug(f"Body: {request.data}")
@@ -105,7 +136,6 @@ def webhook_listener():
         logger.error(f"Invalid JSON payload: {e}")
         abort(400, 'Invalid JSON payload')
 
-    # Check if the applicantId exists in the parsed data
     applicant_id = data.get('applicantId')
     logger.info(f"Applicant ID: {applicant_id}")
     if not applicant_id:
@@ -118,6 +148,12 @@ def webhook_listener():
         logger.info(f"Skipping event of type '{event_type}' for applicant ID {applicant_id}")
         return '', 200  # Exit early if event type is not in the allowed list
 
+    # Check if the event type is allowed for processing
+    level_name = data.get('levelName')
+    if level_name == 'ubo-basic-kyc-level':
+        logger.info(f"Skipping event of levelName 'ubo-basic-kyc-level' for applicant ID {applicant_id}")
+        return '', 200  # Exit early if event type is not in the allowed list
+
     # Check if reviewAnswer is in the allowed list
     review_result = data.get('reviewResult', {})
     review_answer = review_result.get('reviewAnswer')
@@ -125,26 +161,181 @@ def webhook_listener():
         logger.info(f"Skipping event for applicant ID {applicant_id} with reviewAnswer '{review_answer}'")
         return '', 200  # Exit early if reviewAnswer is not allowed
 
-    # Get applicant data with error handling
+    # Offload the address scoring and Discord notification
+    logger.info(f"Offloading processing for applicant ID: {applicant_id}")
+    threading.Thread(target=process_webhook_data, args=(applicant_id, data)).start()
+
+    return '', 200  # Respond immediately
+
+
+def process_webhook_data(applicant_id, data):
+
+    wallet_address = None
+    signature_hash = None
+    program_participation = None
+    is_valid_signature = False
+    address_score = None
+
     try:
+        # Retrieve applicant data
         app_data = get_applicant_data(applicant_id)
-        logger.debug(app_data)
-    except Exception as e:
-        logger.error(f"Failed to retrieve applicant data for ID {applicant_id}: {e}")
-        abort(500, 'Error retrieving applicant data')
 
-    # Process the data and create a human-friendly message
-    message = format_message(data, app_data)
+        review_result = data.get('reviewResult', {})
+        screening_status = review_result.get('reviewAnswer')
 
-    # Send the message to Discord
-    try:
-        logger.info(f"Sending Discord message regarding applicant {applicant_id}")
+        event_type = data.get('type', 'Unknown Event')
+
+        for questionnaire in app_data.get('questionnaires', []):
+            if questionnaire.get('id') == 'web3Identity':
+                sections = questionnaire.get('sections', {})
+                identity_section = sections.get('identity', {})
+                program_section = sections.get('program', {})
+                proof_of_ownership_section = sections.get('proofOfOwnership', {})
+                identity_items = identity_section.get('items', {})
+                program_items = program_section.get('items', {})
+                signature_items = proof_of_ownership_section.get('items', {})
+                wallet_address = identity_items.get('walletAddress', {}).get('value', None)
+                signature_hash = signature_items.get('signatureHash', {}).get('value', None)
+                program_participation = program_items.get('programParticipation', {}).get('value', None)
+                break  # Exit loop once the desired questionnaire is found
+
+        # Log the wallet address and signature hash for debugging
+        logger.debug(f"Wallet Address: {wallet_address}")
+        logger.debug(f"Signature Hash: {signature_hash}")
+
+        if screening_status == "GREEN":
+            if wallet_address:
+                if signature_message and signature_hash:
+                    is_valid_signature = verify_ethereum_signature(
+                        signature_message,
+                        signature_hash,
+                        wallet_address
+                    )
+
+                if is_valid_signature:
+                    address_score = get_address_score(applicant_id, wallet_address)
+                    if address_score is not None and address_score <= acceptable_risk_score:
+                        add_custom_tags(applicant_id, ['Verified Wallet'])
+                else:
+                    add_custom_tags(applicant_id, ['Invalid Hash'])
+                    address_score = None
+
+        # Prepare and send Discord message
+        message = format_message(applicant_id, event_type, screening_status, wallet_address, is_valid_signature, address_score, program_participation)
         send_to_discord(message)
-    except Exception as e:
-        logger.error(f"Failed to send message to Discord: {e}")
-        abort(500, 'Failed to send message to Discord')
 
-    return '', 200
+        logger.info(f"Successfully processed and sent data for applicant ID: {applicant_id}")
+    except Exception as e:
+        logger.error(f"Error processing webhook data for applicant ID {applicant_id}: {e}")
+
+
+def submit_address_request(applicant_id, wallet_address):
+    external_txn_id = generate_unique_id(20)
+
+    url = f"{SUMSUB_BASE_URL}/resources/applicants/{applicant_id}/kyt/txns/-/data"
+
+    payload = {
+        "txnId": external_txn_id,
+        "type": "finance",  # Transaction type
+        "info": {
+            "direction": "out",
+            "currencyCode": "ETH",  # Ethereum
+            "amount": "0.01"  # Fictional amount
+        },
+        "applicant": {
+            "type": "company",
+            "externalUserId": wallet_address,
+            "fullName": ""
+        },
+        "counterparty": {
+            "paymentMethod": {
+                "type": "crypto",
+                "accountId": wallet_address
+            }
+        }
+    }
+    logger.info(f"Submitting address for score: {wallet_address}")
+    logger.debug(f"Payload:\n{json.dumps(payload, indent=4)}")
+
+    headers = {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'utf-8'
+    }
+
+    resp = sign_request(requests.Request("POST", url, data=json.dumps(payload), headers=headers))
+    s = requests.Session()
+    response = s.send(resp, timeout=REQUEST_TIMEOUT)
+
+    logger.debug(f"Response Status Code: {response.status_code}")
+    logger.debug(f"Response Headers: {response.headers}")
+    logger.debug(f"Response Content: {response.text}")
+
+    if response.status_code == 200:
+        try:
+            result = response.json()
+
+            logger.debug(f"Full Response: {json.dumps(result, indent=4)}")  # Pretty print the full response
+            logger.info("Transaction submitted successfully.")
+
+            return external_txn_id
+        except ValueError as e:
+            logger.error(f"Failed to parse JSON response: {e}")
+            logger.error(f"Raw Response Content: {response.text}")
+            return None
+    else:
+        logger.error(f"Failed to submit transaction. Status: {response.status_code}, Response: {response.text}")
+        return None
+
+
+def get_address_score(applicant_id, wallet_address):
+    external_txn_id = submit_address_request(applicant_id, wallet_address)
+
+    if external_txn_id:
+        return poll_address_score(external_txn_id)
+
+
+def poll_address_score(external_txn_id, max_retries=None, delay=None):
+    # Defaults are looked up at call time so that command-line overrides made in __main__ apply.
+    max_retries = polling_max_retries if max_retries is None else max_retries
+    delay = polling_delay if delay is None else delay
+    path = f"/resources/kyt/txns/-;data.txnId={external_txn_id}/one"
+    url = f"{SUMSUB_BASE_URL}{path}"
+
+    logger.info(f"Polling transaction results for txnId: {external_txn_id}")
+    logger.debug(f"URL: {url}")
+
+    resp = sign_request(requests.Request("GET", url))
+    s = requests.Session()
+
+    for attempt in range(1, max_retries + 1):
+        logger.info(f"Polling attempt {attempt}/{max_retries}...")
+        response = s.send(resp, timeout=REQUEST_TIMEOUT)
+
+        logger.debug(f"Response Status Code: {response.status_code}")
+        logger.debug(f"Response Content: {response.text}")
+
+        if response.status_code == 200:
+            try:
+                result = response.json()
+                logger.info(f"Full Response JSON:\n{json.dumps(result, indent=4)}")
+
+                # Check if the scoringResult is available
+                score = result.get('scoringResult', {}).get('score')
+                if score is not None:
+                    logger.info(f"Risk Score: {score}")
+                    return score
+
+                logger.info("Results not ready yet. Retrying...")
+            except ValueError as e:
+                logger.error(f"Failed to parse JSON response: {e}")
+        else:
+            logger.error(f"Error fetching transaction results: {response.status_code}, {response.text}")
+
+        # Wait before the next polling attempt
+        time.sleep(delay)
+
+    logger.error("Max polling attempts reached. Results not available.")
+    return None
 
 
 def get_applicant_data(app_id):
@@ -173,47 +364,101 @@ def get_applicant_data(app_id):
         raise
 
 
-def format_message(data, app_data):
-    """Format the webhook data into a human-friendly Discord message."""
-    event_type = data.get('type', 'Unknown Event')
+def format_message(applicant_id, event_type, screening_status, wallet_address, is_valid_signature, address_score, program_participation):
 
-    # Get the current date and time in the format YYYY-MM-DD HH:mm:ss
     current_time = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
 
-    # Extract the wallet address
-    wallet_address = "N/A"
-    signature_hash = "N/A"
-    for questionnaire in app_data.get('questionnaires', []):
-        if questionnaire.get('id') == 'web3Identity':
-            sections = questionnaire.get('sections', {})
-            identity_section = sections.get('identity', {})
-            proof_of_ownership_section = sections.get('proofOfOwnership', {})
-            identity_items = identity_section.get('items', {})
-            signature_items = proof_of_ownership_section.get('items', {})
-            wallet_address = identity_items.get('walletAddress', {}).get('value', "N/A")
-            signature_hash = signature_items.get('signatureHash', {}).get('value', "N/A")
-            break  # Exit loop once the desired questionnaire is found
+    program_title = PROGRAM_PARTICIPATION_LOOKUP.get(program_participation, "Unknown Program")
 
-    # Log the wallet address and signature hash for debugging
-    logger.debug(f"Wallet Address: {wallet_address}")
-    logger.debug(f"Signature Hash: {signature_hash}")
+    message = "### New Applicant Status\n"
+    message += f"**Program:** {program_title}\n"
 
-    # Convert the entire data dictionary to a human-friendly JSON string
-    formatted_event = json.dumps(data, indent=4)
-    logger.debug(formatted_event)
+    message += "**Review Status:** "
+    if screening_status == "GREEN":
+        message += ":white_check_mark:\n"
+    elif screening_status == "RED":
+        message += ":x:\n"
+    else:
+        message += "N/A\n"
 
-    # Create a formatted message with the event type, timestamp, extracted value, and pretty-printed JSON
-    message = (
-        f"**Event Type:** {event_type}\n"
-        f"**Timestamp:** {current_time} UTC\n"
-        f"**Wallet Address:** {wallet_address}\n"
-        f"**Signature Hash:** {signature_hash}\n"
-        f"**Event Data:**\n```json\n{formatted_event}\n```"
-    )
+    message += "**Hash Status:**     "
+    if screening_status == "GREEN":
+            if is_valid_signature:
+                message += "\U00002705\n"
+            else:
+                message += "\U0000274C\n"
+    else:
+        message += "N/A\n"
+
+    message += "**Risk Score:**        "
+    if screening_status == "GREEN" and address_score is not None:
+        if address_score <= acceptable_risk_score:
+            message += ":green_circle:\n"
+        else:
+            message += ":red_circle:\n"
+    else:
+        message += "N/A\n"
+
+    message += "\n**Event:**\n"
+    message += f"Applicant ID: {applicant_id}\n"
+    message += f"Timestamp: {current_time} UTC\n"
+    message += f"Event Type: {event_type}\n"
+
+    message += "\n**Wallet:**\n"
+
+    message += "Wallet Address: "
+    if wallet_address:
+        message += f"{wallet_address}\n"
+    else:
+        message += "N/A\n"
+
+    message += "Risk Score: "
+    if screening_status == "GREEN" and address_score is not None:
+        message += f"{address_score}\n"
+    else:
+        message += "N/A\n"
+
+    logging.debug(message)
 
     return message
 
-def sign_request(request):
+
+def add_custom_tags(applicant_id, tags):
+    url = SUMSUB_BASE_URL + '/resources/applicants/' + applicant_id + '/tags/add'
+
+    logger.info(f"Adding tags for applicant: {applicant_id}")
+    logger.debug(f"Payload:\n{json.dumps(tags, indent=4)}")
+
+    headers = {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'utf-8'
+    }
+
+    resp = sign_request(requests.Request("POST", url, data=json.dumps(tags), headers=headers))
+
+    session = requests.Session()
+    response = session.send(resp, timeout=REQUEST_TIMEOUT)
+
+    logger.debug(f"Response Status Code: {response.status_code}")
+    logger.debug(f"Response Headers: {response.headers}")
+    logger.debug(f"Response Content: {response.text}")
+
+    if response.status_code == 200:
+        try:
+            result = response.json()
+            logger.debug(f"Full Response: {json.dumps(result, indent=4)}")
+            logger.info("Tags added successfully.")
+            return result
+        except ValueError as e:
+            logger.error(f"Failed to parse JSON response: {e}")
+            logger.error(f"Raw Response Content: {response.text}")
+            return None
+    else:
+        logger.error(f"Failed to add tags. Status: {response.status_code}, Response: {response.text}")
+        return None
+
+
+def sign_request(request: requests.Request) -> requests.PreparedRequest:
     prep_req = request.prepare()
 
     now = int(time.time())
@@ -237,6 +482,21 @@ def sign_request(request):
     prep_req.headers['X-App-Access-Sig'] = signature.hexdigest()
 
     return prep_req
+
+
+def verify_ethereum_signature(message, signature, expected_address):
+    """True if expected_address signed message. Handles plain wallets and smart contract wallets (e.g. Safe)."""
+    logger.debug(f"Verifying signature against message: -{message}-")
+    logger.debug(f"Signature hash: -{signature}-")
+    logger.debug(f"Expected address: -{expected_address}-")
+
+    result = signature_verification.verify_wallet_signature(
+        message, signature, expected_address, rpc_url=eth_rpc_url, policy=contract_wallet_policy
+    )
+    # The reason goes to the log only; the Discord message stays a plain pass/fail.
+    logger.info(f"Signature check for {expected_address}: {result.status} ({result.wallet_type}: {result.detail})")
+    return result.is_valid
+
 
 def send_to_discord(message):
     """Send the formatted message to Discord via webhook."""
@@ -278,21 +538,49 @@ def parse_args():
                         help='Path to the SSL certificate file (default: from CERT_PATH env var)')
     parser.add_argument('--key', type=str, default=os.environ.get('KEY_PATH', 'certs/key.pem'),
                         help='Path to the SSL key file (default: from KEY_PATH env var)')
-    parser.add_argument('--log-level', type=str, default=LOG_LEVEL,
+    parser.add_argument('--log-level', type=str, default=log_level,
                         choices=['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'],
                         help='Set the log level (default: from LOG_LEVEL env var or INFO)')
     parser.add_argument('--workers', type=int, default=int(os.environ.get('WORKERS', 2)),
                         help='Number of Gunicorn worker processes (default: from WORKERS env var or 2)')
     parser.add_argument('--threads', type=int, default=int(os.environ.get('THREADS', 4)),
                         help='Number of threads per worker (default: from THREADS env var or 4)')
+    parser.add_argument('--signature-message', type=str, default=signature_message,
+                        help='Message that must be signed by the owner address. Maybe be omitted to turn off signature checking.')
+    parser.add_argument('--eth-rpc-url', type=str, default=eth_rpc_url,
+                        help='Ethereum mainnet JSON-RPC URL, used to check smart contract wallet (e.g. Safe) signatures. '
+                             'If omitted, only plain wallet (EOA) signatures can pass.')
+    parser.add_argument('--contract-wallet-policy', type=str, default=contract_wallet_policy,
+                        help='How to judge smart contract wallet signatures: '
+                             f'{", ".join(signature_verification.POLICIES)} (default: from CONTRACT_WALLET_POLICY env var '
+                             f'or {signature_verification.DEFAULT_POLICY}). See README.')
+    parser.add_argument('--acceptable-risk-score', type=int, default=acceptable_risk_score,
+                        help='Minimum address risk score required')
+    parser.add_argument('--polling-max-retries', type=int, default=polling_max_retries,
+                        help='Maximum number of polling requests for address score before quitting')
+    parser.add_argument('--polling-delay', type=int, default=polling_delay,
+                        help='Number of seconds between polling retries')
     return parser.parse_args()
+
+
+def apply_args(args):
+    """Apply command-line overrides to the settings read from the environment at import."""
+    global log_level, LOG_LEVEL, signature_message, eth_rpc_url, contract_wallet_policy
+    global acceptable_risk_score, polling_max_retries, polling_delay
+    log_level = LOG_LEVEL = args.log_level
+    signature_message = args.signature_message
+    eth_rpc_url = args.eth_rpc_url
+    contract_wallet_policy = signature_verification.normalise_policy(args.contract_wallet_policy)
+    acceptable_risk_score = args.acceptable_risk_score
+    polling_max_retries = args.polling_max_retries
+    polling_delay = args.polling_delay
+    logging.getLogger().setLevel(log_level)
+    logger.setLevel(log_level)
 
 
 if __name__ == '__main__':
     args = parse_args()
-
-    logging.getLogger().setLevel(args.log_level)
-    logger.setLevel(args.log_level)
+    apply_args(args)
 
     options = {
         'bind': f'{args.host}:{args.port}',

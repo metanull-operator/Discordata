@@ -1,7 +1,7 @@
-"""Import-time configuration: required secrets, ALLOWED_IPS parsing and LOG_LEVEL.
+"""Import-time configuration, checked in a fresh interpreter because discordata reads its environment once, at import.
 
-These run the module in a fresh interpreter, because discordata reads its
-environment once, at import.
+Covers the required secrets, ALLOWED_IPS, LOG_LEVEL and the Hash Status settings (SIGNATURE_MESSAGE, ETH_RPC_URL,
+CONTRACT_WALLET_POLICY, ACCEPTABLE_RISK_SCORE, POLLING_*). Command-line overrides are tested in test_server.py.
 """
 
 import os
@@ -16,12 +16,13 @@ BASE_ENV = {
     "WEBHOOK_SECRET": "s",
     "DISCORD_WEBHOOK_URL": "https://discord.example.test/hook",
 }
+# Variables a test may set; cleared first so the developer's own environment can't leak in.
+CLEARED = {"WEBHOOK_SECRET", "DISCORD_WEBHOOK_URL", "ALLOWED_IPS", "LOG_LEVEL", "SIGNATURE_MESSAGE", "ETH_RPC_URL",
+           "CONTRACT_WALLET_POLICY", "ACCEPTABLE_RISK_SCORE", "POLLING_MAX_RETRIES", "POLLING_DELAY"}
 
 
 def run_import(code, **env):
-    full_env = {k: v for k, v in os.environ.items() if k not in {"WEBHOOK_SECRET", "DISCORD_WEBHOOK_URL"}}
-    full_env.pop("ALLOWED_IPS", None)
-    full_env.pop("LOG_LEVEL", None)
+    full_env = {k: v for k, v in os.environ.items() if k not in CLEARED}
     full_env.update({k: v for k, v in env.items() if v is not None})
     return subprocess.run(
         [sys.executable, "-c", f"import discordata\n{code}"],
@@ -43,6 +44,17 @@ def test_import_fails_without_required_secret(missing):
 
 def test_import_succeeds_with_required_secrets():
     result = run_import("print('ok')", **BASE_ENV)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+def test_import_ignores_the_command_line():
+    """A WSGI server's own arguments must not reach discordata's settings or make import fail."""
+    result = subprocess.run(
+        [sys.executable, "-c", "import discordata; print('ok')", "--bind", "0.0.0.0:1", "--workers", "9"],
+        cwd=REPO_ROOT, env={**{k: v for k, v in os.environ.items() if k not in CLEARED}, **BASE_ENV},
+        capture_output=True, text=True, timeout=60,
+    )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
 
@@ -77,6 +89,43 @@ def test_log_level_is_read_from_environment(value, expected):
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == [expected, expected]
+
+
+SETTINGS = ("print(discordata.signature_message, discordata.eth_rpc_url, discordata.contract_wallet_policy, "
+            "discordata.acceptable_risk_score, discordata.polling_max_retries, discordata.polling_delay, sep='|')")
+
+
+def test_hash_status_settings_defaults():
+    result = run_import(SETTINGS, **BASE_ENV)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "None|None|strict|20|10|5"
+
+
+def test_hash_status_settings_come_from_the_environment():
+    """One check per setting: a setting missed here would silently fall back to its default in production."""
+    result = run_import(
+        SETTINGS,
+        SIGNATURE_MESSAGE="hello",
+        ETH_RPC_URL="http://127.0.0.1:8545",
+        CONTRACT_WALLET_POLICY=" Any_Owner ",
+        ACCEPTABLE_RISK_SCORE="35",
+        POLLING_MAX_RETRIES="3",
+        POLLING_DELAY="7",
+        **BASE_ENV,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "hello|http://127.0.0.1:8545|any_owner|35|3|7"
+    # Integers, not strings: the risk score is compared with <=.
+    result = run_import("print(type(discordata.acceptable_risk_score).__name__)", ACCEPTABLE_RISK_SCORE="35",
+                        **BASE_ENV)
+    assert result.stdout.strip() == "int"
+
+
+@pytest.mark.parametrize("value", ["yolo", "owner-review"])
+def test_unknown_policy_stops_startup(value):
+    result = run_import("", CONTRACT_WALLET_POLICY=value, **BASE_ENV)
+    assert result.returncode != 0
+    assert "Unknown contract wallet policy" in result.stderr
 
 
 def test_wsgi_entry_point_is_a_flask_app():
