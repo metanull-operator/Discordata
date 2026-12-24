@@ -5,7 +5,9 @@ webhook request is received, Discordata requests additional applicant data via a
 message, and sends the message via the Discord webhook URL.
 
 Discord data can be run as a standalone application or as a
-docker container. 
+docker container. In both cases the Flask application is served by
+[Gunicorn](https://gunicorn.org/), a production-grade WSGI server,
+rather than Flask's built-in development server.
 
 By default Discordata will listen on port `1276` for requests
 to the `webhook` endpoint. Port 1276 must be opened and forwarded
@@ -48,12 +50,12 @@ Two environment variables are required to be exported to Discordata in order to 
 - `DISCORD_WEBHOOK_URL` - The URL for the Discord webhook to be 
   used to send messages to Discord. This can be provided by the
   administrators of the Discord server.
-- `SUBSUM_SECRET_KEY` - Secret key required to access Sumsub API.
+- `SUMSUB_SECRET_KEY` - Secret key required to access Sumsub API.
 - `SUMSUB_APP_TOKEN` - App token required to access Sumsub API.
 
 ### Optional Environment Variables
 
-Two additional environment variables may be set to modify default behaviors:
+Additional environment variables may be set to modify default behaviors:
 
 - `ALLOWED_IPS` - Comma-delimited list of remote IP addresses or subnets
   from which requests will be accepted. Defaults to `0.0.0.0`, all remote IP addresses.
@@ -72,6 +74,13 @@ Two additional environment variables may be set to modify default behaviors:
 - `MEDIUM_RISK_SCORE` - The maximum risk score shown as medium risk (🟡). See [Risk Score](#risk-score). Defaults to blank, which means there is no medium level.
 - `POLLING_MAX_RETRIES` - Maximum number of attempts to retrieve the Ethereum address risk score. Defaults to `10`.
 - `POLLING_DELAY` - The number of seconds between attempts to retrieve the Ethereum address risk score. Defaults to  `5`.
+- `WORKERS` - Number of Gunicorn worker processes. Defaults to `2`.
+- `THREADS` - Number of threads per Gunicorn worker. Defaults to `4`.
+
+Each of these can also be passed as a command-line flag to
+`discordata.py` (for example `--port`, `--cert`, `--workers`, `--signature-message`,
+`--eth-rpc-url`). A flag overrides the environment variable. Run
+`python3 discordata.py --help` for the full list.
 
 ### Set Environment Variables in .env
 
@@ -107,12 +116,15 @@ docker run \
     -p 1276:1276 \
     --env-file .env \
     --name discordata \
-    -v <PATH_TO_REPO>/certs/cert.pem:/certs/cert.pem \
-    -v <PATH_TO_REPO>/certs/key.pem:/certs/key.pem \
+    -v <PATH_TO_CERT>/cert.pem:/certs/cert.pem:ro \
+    -v <PATH_TO_CERT>/key.pem:/certs/key.pem:ro \
     discordata
 ```
 
-Otherwise, place your organization's `cert.pem` and `key.pem` file in the `certs/` directory.
+The image always reads the certificate and key from `/certs/cert.pem` and
+`/certs/key.pem` inside the container, so mount them there. The `certs/`
+directory is excluded from the image by `.dockerignore`: certificates are never
+built into the image.
 
 ## Standalone
 
@@ -126,6 +138,15 @@ pip3 install -r requirements.txt
 
 ```console
 WEBHOOK_SECRET="webhook secret" DISCORD_WEBHOOK_URL="discord webhook url" SUMSUB_SECRET_KEY="sumsub secret key" SUMSUB_APP_TOKEN="sumsub app token" ./discordata.sh --cert certs/cert.pem --key certs/key.pem --signature-message "Sign this message"
+```
+
+`discordata.sh` starts `discordata.py`, which runs the app under Gunicorn with
+TLS enabled. Gunicorn can also be invoked directly, with every setting taken
+from environment variables:
+
+```console
+gunicorn --bind 0.0.0.0:1276 --certfile certs/cert.pem --keyfile certs/key.pem \
+    --workers 2 --threads 4 --timeout 120 --access-logfile - discordata:app
 ```
 
 ## Hash Status

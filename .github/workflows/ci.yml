@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, signature-verification]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -34,12 +34,12 @@ jobs:
 
   test:
     name: Tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        # 3.9 is what the Dockerfile runs in production.
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        # 3.12 is what the Dockerfile runs in production.
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v5
 
@@ -105,12 +105,12 @@ jobs:
             "$IMAGE"
           for i in $(seq 1 30); do
             if curl -sk -o /dev/null "$BASE_URL/webhook"; then
-              echo "Discordata is up after ${i}s"
+              echo "Gunicorn is up after ${i}s"
               exit 0
             fi
             sleep 1
           done
-          echo "Discordata did not start in 30s"
+          echo "Gunicorn did not start in 30s"
           exit 1
 
       - name: Smoke test
@@ -137,6 +137,7 @@ jobs:
           echo "$headers"
           echo "$headers" | grep -qi '^strict-transport-security:'
           echo "$headers" | grep -qi '^content-security-policy:'
+          echo "$headers" | grep -qi '^server: gunicorn'
 
           # The image must have the signature verification dependencies.
           docker exec discordata python -c "import signature_verification, eth_account, eth_abi, eth_utils"

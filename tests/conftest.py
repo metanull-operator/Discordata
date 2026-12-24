@@ -1,7 +1,7 @@
 """Shared fixtures for the Discordata test suite.
 
-discordata.py reads its configuration from environment variables and the
-command line when it is imported, and refuses to import without WEBHOOK_SECRET
+discordata.py reads its configuration from environment variables when it is
+imported, and refuses to import without WEBHOOK_SECRET
 and DISCORD_WEBHOOK_URL. Both are set here, before any test module imports it.
 """
 
@@ -10,7 +10,6 @@ import hmac
 import ipaddress
 import json
 import os
-import sys
 
 import pytest
 from flask.testing import FlaskClient
@@ -26,13 +25,7 @@ TEST_ENV = {
 for _key, _value in TEST_ENV.items():
     os.environ.setdefault(_key, _value)
 
-# discordata parses sys.argv at import; keep pytest's own arguments away from it.
-_saved_argv = sys.argv
-sys.argv = ["discordata.py"]
-try:
-    import discordata  # noqa: E402  (must come after the environment is set)
-finally:
-    sys.argv = _saved_argv
+import discordata  # noqa: E402  (must come after the environment is set)
 
 # The signature from the Safe wallet that prompted EIP-1271 support (mainnet Safe 1.4.1).
 SAFE_ADDRESS = "0x79bE272CDf0d15C7F27891229b14E7C5EcfaA269"

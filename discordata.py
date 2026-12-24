@@ -14,6 +14,8 @@ import threading
 import random
 import string
 
+from gunicorn.app.base import BaseApplication
+
 import signature_verification
 
 HMAC_HEADER_NAME = 'x-payload-digest'
@@ -54,60 +56,30 @@ def optional_int(value):
 app = Flask(__name__)
 Talisman(app)  # Adds HTTPS and security headers
 
-# Parse command-line arguments
-parser = argparse.ArgumentParser(description='Run the Discordata Flask application.')
-parser.add_argument('--host', type=str, default=os.environ.get('HOST', '0.0.0.0'),
-                    help='The network interface to bind to and listen for requests on (default: from HOST env var or 0.0.0.0)')
-parser.add_argument('--port', type=int, default=int(os.environ.get('PORT', 1276)),
-                    help='The port number to listen on (default: from PORT env var or 1276)')
-parser.add_argument('--cert', type=str, default=os.environ.get('CERT_PATH', 'certs/cert.pem'),
-                    help='Path to the SSL certificate file (default: from CERT_PATH env var)')
-parser.add_argument('--key', type=str, default=os.environ.get('KEY_PATH', 'certs/key.pem'),
-                    help='Path to the SSL key file (default: from KEY_PATH env var)')
-parser.add_argument('--log-level', type=str, default=os.environ.get('LOG_LEVEL', 'INFO').upper(),
-                    choices=['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'],
-                    help='Set the log level (default: from LOG_LEVEL env var or INFO)')
-parser.add_argument('--signature-message', type=str, default=os.environ.get('SIGNATURE_MESSAGE', None),
-                    help='Message that must be signed by the owner address. Maybe be omitted to turn off signature checking.')
-parser.add_argument('--eth-rpc-url', type=str, default=os.environ.get('ETH_RPC_URL', None),
-                    help='Ethereum mainnet JSON-RPC URL, used to check smart contract wallet (e.g. Safe) signatures. '
-                         'If omitted, only plain wallet (EOA) signatures can pass.')
-parser.add_argument('--contract-wallet-policy', type=str,
-                    default=os.environ.get('CONTRACT_WALLET_POLICY', signature_verification.DEFAULT_POLICY),
-                    help='How to judge smart contract wallet signatures: '
-                         f'{", ".join(signature_verification.POLICIES)} (default: from CONTRACT_WALLET_POLICY env var '
-                         f'or {signature_verification.DEFAULT_POLICY}). See README.')
-parser.add_argument('--acceptable-risk-score', type=int, default=os.environ.get('ACCEPTABLE_RISK_SCORE', 20),
-                    help='Minimum address risk score required')
-parser.add_argument('--medium-risk-score', type=optional_int, default=os.environ.get('MEDIUM_RISK_SCORE', ''),
-                    help='Maximum address risk score shown as medium risk. Scores above the acceptable risk score, '
-                         'up to and including this value, are medium. Leave blank for no medium level '
-                         '(default: from MEDIUM_RISK_SCORE env var or blank)')
-parser.add_argument('--polling-max-retries', type=int, default=os.environ.get('POLLING_MAX_RETRIES', 10),
-                    help='Maximum number of polling requests for address score before quitting')
-parser.add_argument('--polling-delay', type=int, default=os.environ.get('POLLING_DELAY', 5),
-                    help='Number of seconds between polling retries')
-args = parser.parse_args()
+# Configuration is read from environment variables at import time, so it also applies when a WSGI
+# server loads the app directly (e.g. `gunicorn discordata:app`). Command-line flags, parsed only
+# when discordata.py is run as a script (see parse_args() and __main__), override these values.
+log_level = os.environ.get('LOG_LEVEL', 'INFO').upper()
+LOG_LEVEL = log_level
+signature_message = os.environ.get('SIGNATURE_MESSAGE') or None
+eth_rpc_url = os.environ.get('ETH_RPC_URL') or None
+# Checked here, at startup: an unknown policy would otherwise make every signature check fail later.
+contract_wallet_policy = signature_verification.normalise_policy(
+    os.environ.get('CONTRACT_WALLET_POLICY', signature_verification.DEFAULT_POLICY))
+acceptable_risk_score = int(os.environ.get('ACCEPTABLE_RISK_SCORE', 20))
+polling_max_retries = int(os.environ.get('POLLING_MAX_RETRIES', 10))
+polling_delay = int(os.environ.get('POLLING_DELAY', 5))
+medium_risk_score = optional_int(os.environ.get('MEDIUM_RISK_SCORE', ''))  # None means there is no medium level
 
-if args.medium_risk_score is not None and args.medium_risk_score < args.acceptable_risk_score:
-    parser.error(f"MEDIUM_RISK_SCORE ({args.medium_risk_score}) must not be lower than "
-                 f"ACCEPTABLE_RISK_SCORE ({args.acceptable_risk_score}). Leave it blank for no medium level.")
 
-# Use command-line arguments or environment variables for configurations
-host = args.host
-port = args.port
-cert_path = args.cert
-key_path = args.key
-log_level = args.log_level
-signature_message = args.signature_message
-eth_rpc_url = args.eth_rpc_url
-# Checked here, not by argparse: argparse does not check environment defaults against choices, and an
-# unknown policy would otherwise make every signature check fail later.
-contract_wallet_policy = signature_verification.normalise_policy(args.contract_wallet_policy)
-polling_max_retries = args.polling_max_retries
-polling_delay = args.polling_delay
-acceptable_risk_score = args.acceptable_risk_score
-medium_risk_score = args.medium_risk_score  # None means there is no medium level
+def check_medium_risk_score(medium, acceptable):
+    """Stop startup if the medium level sits below the acceptable level."""
+    if medium is not None and medium < acceptable:
+        raise ValueError(f"MEDIUM_RISK_SCORE ({medium}) must not be lower than "
+                         f"ACCEPTABLE_RISK_SCORE ({acceptable}). Leave it blank for no medium level.")
+
+
+check_medium_risk_score(medium_risk_score, acceptable_risk_score)
 
 # Configure logging
 logging.basicConfig(level=log_level)
@@ -346,7 +318,10 @@ def get_address_score(applicant_id, wallet_address):
         return poll_address_score(external_txn_id)
 
 
-def poll_address_score(external_txn_id, max_retries=polling_max_retries, delay=polling_delay):
+def poll_address_score(external_txn_id, max_retries=None, delay=None):
+    # Defaults are looked up at call time so that command-line overrides made in __main__ apply.
+    max_retries = polling_max_retries if max_retries is None else max_retries
+    delay = polling_delay if delay is None else delay
     path = f"/resources/kyt/txns/-;data.txnId={external_txn_id}/one"
     url = f"{SUMSUB_BASE_URL}{path}"
 
@@ -561,6 +536,97 @@ def send_to_discord(message):
     if response.status_code != 204:
         logger.error(f'Failed to send message to Discord: {response.text}')
 
+class DiscordataServer(BaseApplication):
+    """Run the Flask app under Gunicorn, a production-grade WSGI server."""
+
+    def __init__(self, application, options=None):
+        self.options = options or {}
+        self.application = application
+        super().__init__()
+
+    def load_config(self):
+        for key, value in self.options.items():
+            if key in self.cfg.settings and value is not None:
+                self.cfg.set(key.lower(), value)
+
+    def load(self):
+        return self.application
+
+
+def parse_args():
+    """Parse command-line arguments, falling back to environment variables."""
+    parser = argparse.ArgumentParser(description='Run the Discordata Flask application.')
+    parser.add_argument('--host', type=str, default=os.environ.get('HOST', '0.0.0.0'),
+                        help='The IP address to bind to (default: from HOST env var or 0.0.0.0)')
+    parser.add_argument('--port', type=int, default=int(os.environ.get('PORT', 1276)),
+                        help='The port number to listen on (default: from PORT env var or 1276)')
+    parser.add_argument('--cert', type=str, default=os.environ.get('CERT_PATH', 'certs/cert.pem'),
+                        help='Path to the SSL certificate file (default: from CERT_PATH env var)')
+    parser.add_argument('--key', type=str, default=os.environ.get('KEY_PATH', 'certs/key.pem'),
+                        help='Path to the SSL key file (default: from KEY_PATH env var)')
+    parser.add_argument('--log-level', type=str, default=log_level,
+                        choices=['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'],
+                        help='Set the log level (default: from LOG_LEVEL env var or INFO)')
+    parser.add_argument('--workers', type=int, default=int(os.environ.get('WORKERS', 2)),
+                        help='Number of Gunicorn worker processes (default: from WORKERS env var or 2)')
+    parser.add_argument('--threads', type=int, default=int(os.environ.get('THREADS', 4)),
+                        help='Number of threads per worker (default: from THREADS env var or 4)')
+    parser.add_argument('--signature-message', type=str, default=signature_message,
+                        help='Message that must be signed by the owner address. Maybe be omitted to turn off signature checking.')
+    parser.add_argument('--eth-rpc-url', type=str, default=eth_rpc_url,
+                        help='Ethereum mainnet JSON-RPC URL, used to check smart contract wallet (e.g. Safe) signatures. '
+                             'If omitted, only plain wallet (EOA) signatures can pass.')
+    parser.add_argument('--contract-wallet-policy', type=str, default=contract_wallet_policy,
+                        help='How to judge smart contract wallet signatures: '
+                             f'{", ".join(signature_verification.POLICIES)} (default: from CONTRACT_WALLET_POLICY env var '
+                             f'or {signature_verification.DEFAULT_POLICY}). See README.')
+    parser.add_argument('--acceptable-risk-score', type=int, default=acceptable_risk_score,
+                        help='Minimum address risk score required')
+    parser.add_argument('--medium-risk-score', type=optional_int,
+                        default='' if medium_risk_score is None else str(medium_risk_score),
+                        help='Maximum address risk score shown as medium risk. Scores above the acceptable risk score, '
+                             'up to and including this value, are medium. Leave blank for no medium level '
+                             '(default: from MEDIUM_RISK_SCORE env var or blank)')
+    parser.add_argument('--polling-max-retries', type=int, default=polling_max_retries,
+                        help='Maximum number of polling requests for address score before quitting')
+    parser.add_argument('--polling-delay', type=int, default=polling_delay,
+                        help='Number of seconds between polling retries')
+    return parser.parse_args()
+
+
+def apply_args(args):
+    """Apply command-line overrides to the settings read from the environment at import."""
+    global log_level, LOG_LEVEL, signature_message, eth_rpc_url, contract_wallet_policy
+    global acceptable_risk_score, medium_risk_score, polling_max_retries, polling_delay
+    check_medium_risk_score(args.medium_risk_score, args.acceptable_risk_score)
+    log_level = LOG_LEVEL = args.log_level
+    signature_message = args.signature_message
+    eth_rpc_url = args.eth_rpc_url
+    contract_wallet_policy = signature_verification.normalise_policy(args.contract_wallet_policy)
+    acceptable_risk_score = args.acceptable_risk_score
+    medium_risk_score = args.medium_risk_score
+    polling_max_retries = args.polling_max_retries
+    polling_delay = args.polling_delay
+    logging.getLogger().setLevel(log_level)
+    logger.setLevel(log_level)
+
+
 if __name__ == '__main__':
-    # Run the Flask app with command-line arguments or environment variable configurations
-    app.run(ssl_context=(cert_path, key_path), host=host, port=port)
+    args = parse_args()
+    apply_args(args)
+
+    options = {
+        'bind': f'{args.host}:{args.port}',
+        'certfile': args.cert,
+        'keyfile': args.key,
+        'workers': args.workers,
+        'threads': args.threads,
+        # The webhook handler calls the Sumsub API with a REQUEST_TIMEOUT-second
+        # timeout, so give workers enough headroom not to be killed mid-request.
+        'timeout': REQUEST_TIMEOUT * 2,
+        'loglevel': args.log_level.lower(),
+        # Log each request to stdout, as the Flask development server did.
+        'accesslog': '-',
+        'errorlog': '-',
+    }
+    DiscordataServer(app, options).run()
