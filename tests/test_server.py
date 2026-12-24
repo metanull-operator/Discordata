@@ -9,6 +9,8 @@ from gunicorn.app.base import BaseApplication
 
 SCRIPT = Path(__file__).resolve().parent.parent / "discordata.py"
 ENV_VARS = ["HOST", "PORT", "CERT_PATH", "KEY_PATH", "WORKERS", "THREADS", "LOG_LEVEL"]
+SETTINGS = ["log_level", "LOG_LEVEL", "signature_message", "eth_rpc_url", "contract_wallet_policy",
+            "acceptable_risk_score", "polling_max_retries", "polling_delay"]
 
 
 @pytest.fixture
@@ -77,6 +79,42 @@ def test_command_line_overrides_environment(app_module, clean_env):
     clean_env.setattr("sys.argv", ["discordata.py", "--port", "9000", "--workers", "1", "--log-level", "DEBUG"])
     args = app_module.parse_args()
     assert (args.port, args.workers, args.log_level) == (9000, 1, "DEBUG")
+
+
+def test_parse_args_defaults_to_the_import_time_settings(app_module, clean_env):
+    clean_env.setattr("sys.argv", ["discordata.py"])
+    args = app_module.parse_args()
+    assert (args.signature_message, args.eth_rpc_url, args.contract_wallet_policy) == (
+        app_module.signature_message, app_module.eth_rpc_url, app_module.contract_wallet_policy)
+    assert (args.acceptable_risk_score, args.polling_max_retries, args.polling_delay) == (
+        app_module.acceptable_risk_score, app_module.polling_max_retries, app_module.polling_delay)
+
+
+@pytest.fixture
+def restore_settings(app_module, preserve_logging):
+    saved = {name: getattr(app_module, name) for name in SETTINGS}
+    yield
+    for name, value in saved.items():
+        setattr(app_module, name, value)
+
+
+def test_command_line_overrides_hash_status_settings(app_module, clean_env, restore_settings):
+    clean_env.setattr("sys.argv", [
+        "discordata.py", "--signature-message", "msg", "--eth-rpc-url", "http://node:8545",
+        "--contract-wallet-policy", "Any_Owner", "--acceptable-risk-score", "40",
+        "--polling-max-retries", "2", "--polling-delay", "1", "--log-level", "ERROR",
+    ])
+    app_module.apply_args(app_module.parse_args())
+    assert (app_module.signature_message, app_module.eth_rpc_url, app_module.contract_wallet_policy) == (
+        "msg", "http://node:8545", "any_owner")
+    assert (app_module.acceptable_risk_score, app_module.polling_max_retries, app_module.polling_delay) == (40, 2, 1)
+    assert app_module.LOG_LEVEL == "ERROR"
+
+
+def test_command_line_rejects_unknown_policy(app_module, clean_env, restore_settings):
+    clean_env.setattr("sys.argv", ["discordata.py", "--contract-wallet-policy", "yolo"])
+    with pytest.raises(ValueError, match="Unknown contract wallet policy"):
+        app_module.apply_args(app_module.parse_args())
 
 
 def test_parse_args_rejects_invalid_log_level(app_module, clean_env):

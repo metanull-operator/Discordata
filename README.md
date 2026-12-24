@@ -1,8 +1,8 @@
 # Discordata
-Discordata is a simple bridge between incoming KYC provider webhook
+Discordata is a bridge between incoming Sumsub KYC provider webhook
 requests and outgoing Discord webhook requests. Each time a
-webhook request is received, Discordata formats a Discord
-and sends it via the Discord webhook URL.
+webhook request is received, Discordata requests additional applicant data via an API call to Sumsub, requests Ethereum address risk score via an API call to Sumsub, optionally verifies an Ethereum digital signature, formats a
+message, and sends the message via the Discord webhook URL.
 
 Discord data can be run as a standalone application or as a
 docker container. In both cases the Flask application is served by
@@ -50,28 +50,36 @@ Two environment variables are required to be exported to Discordata in order to 
 - `DISCORD_WEBHOOK_URL` - The URL for the Discord webhook to be 
   used to send messages to Discord. This can be provided by the
   administrators of the Discord server.
+- `SUMSUB_SECRET_KEY` - Secret key required to access Sumsub API.
+- `SUMSUB_APP_TOKEN` - App token required to access Sumsub API.
 
 ### Optional Environment Variables
 
 Additional environment variables may be set to modify default behaviors:
 
-- `ALLOWED_IPS` - Comma-delimited list of IP addresses or subnets
-  from which requests will be accepted. Defaults to `0.0.0.0`.
+- `ALLOWED_IPS` - Comma-delimited list of remote IP addresses or subnets
+  from which requests will be accepted. Defaults to `0.0.0.0`, all remote IP addresses.
 - `PORT` - Port on which Discordata will listen. For Docker containers,
   this is the internal port on which Discordata is listening. The
   external port can be adjusted with the `-p` flag on the run
   command. Defaults to `1276`.
-- `HOST` - IP address on which Discordata will listen. Defaults to `0.0.0.0`.
-- `CERT_PATH` / `KEY_PATH` - Paths to the TLS certificate and key.
-  Default to `certs/cert.pem` and `certs/key.pem`.
-- `LOG_LEVEL` - One of `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`.
-  Defaults to `INFO`.
+- `HOST` - The network interface to which Discordata should bind and listen for requests. Defaults to `0.0.0.0`, all network interfaces.
+- `CERT_PATH` - Path to the SSL cerificate file.
+- `KEY_PATH` - Path to the SSL key file.
+- `LOG_LEVEL` - Level of log messages to output. Allowed values: `DEBUG`, `INFO`, `WARNING`, `ERROR`, and `CRITICAL`. Defaults to `INFO`.
+- `SIGNATURE_MESSAGE` - The message to be signed by the applicant's Ethereum address. Used to verify the signature. Signature verification is skipped if this value is not present.
+- `ETH_RPC_URL` - Ethereum mainnet JSON-RPC URL, for example your own execution client (`http://127.0.0.1:8545`). Needed to check signatures from smart contract wallets such as Safe. Without it, only plain wallet (EOA) signatures can pass, and every smart contract wallet shows ❌.
+- `CONTRACT_WALLET_POLICY` - How smart contract wallet signatures are judged. One of `strict`, `any_owner` or `single_owner`. Defaults to `strict`. See [Smart contract wallets](#smart-contract-wallets-safe).
+- `ACCEPTABLE_RISK_SCORE` - The maximum risk score allowed to pass the Ethereum address risk review. All scores less than or equal to this value pass the review. Defaults to `20`.
+- `POLLING_MAX_RETRIES` - Maximum number of attempts to retrieve the Ethereum address risk score. Defaults to `10`.
+- `POLLING_DELAY` - The number of seconds between attempts to retrieve the Ethereum address risk score. Defaults to  `5`.
 - `WORKERS` - Number of Gunicorn worker processes. Defaults to `2`.
 - `THREADS` - Number of threads per Gunicorn worker. Defaults to `4`.
 
 Each of these can also be passed as a command-line flag to
-`discordata.py` (`--host`, `--port`, `--cert`, `--key`, `--log-level`,
-`--workers`, `--threads`). Run `python3 discordata.py --help` for details.
+`discordata.py` (for example `--port`, `--cert`, `--workers`, `--signature-message`,
+`--eth-rpc-url`). A flag overrides the environment variable. Run
+`python3 discordata.py --help` for the full list.
 
 ### Set Environment Variables in .env
 
@@ -107,12 +115,15 @@ docker run \
     -p 1276:1276 \
     --env-file .env \
     --name discordata \
-    -v <PATH_TO_REPO>/certs/cert.pem:/certs/cert.pem \
-    -v <PATH_TO_REPO>/certs/key.pem:/certs/key.pem \
+    -v <PATH_TO_CERT>/cert.pem:/certs/cert.pem:ro \
+    -v <PATH_TO_CERT>/key.pem:/certs/key.pem:ro \
     discordata
 ```
 
-Otherwise, place your organization's `cert.pem` and `key.pem` file in the `certs/` directory.
+The image always reads the certificate and key from `/certs/cert.pem` and
+`/certs/key.pem` inside the container, so mount them there. The `certs/`
+directory is excluded from the image by `.dockerignore`: certificates are never
+built into the image.
 
 ## Standalone
 
@@ -125,28 +136,43 @@ pip3 install -r requirements.txt
 ### Run discordata.sh
 
 ```console
-./discordata.sh
+WEBHOOK_SECRET="webhook secret" DISCORD_WEBHOOK_URL="discord webhook url" SUMSUB_SECRET_KEY="sumsub secret key" SUMSUB_APP_TOKEN="sumsub app token" ./discordata.sh --cert certs/cert.pem --key certs/key.pem --signature-message "Sign this message"
 ```
 
-`discordata.sh` loads `.env` and starts `discordata.py`, which runs the app
-under Gunicorn with TLS enabled. Alternatively, Gunicorn can be invoked
-directly, for example:
+`discordata.sh` starts `discordata.py`, which runs the app under Gunicorn with
+TLS enabled. Gunicorn can also be invoked directly, with every setting taken
+from environment variables:
 
 ```console
 gunicorn --bind 0.0.0.0:1276 --certfile certs/cert.pem --keyfile certs/key.pem \
     --workers 2 --threads 4 --timeout 120 --access-logfile - discordata:app
 ```
 
-# mock-webhook-request.py
+## Hash Status
 
-`mock-webhook-request.py` sends a fake webhook request to the
-provided webhook URL.
+When a review is GREEN, the Discord message shows whether the applicant's wallet signed `SIGNATURE_MESSAGE`:
 
-To run:
+| Hash Status | Meaning | Sumsub tag |
+| --- | --- | --- |
+| ✅ | Signature is valid. The wallet risk score is then requested. | `Verified Wallet` if the risk score is at or below `ACCEPTABLE_RISK_SCORE` |
+| ❌ | Signature is not valid, there was no signature to check, or it could not be confirmed (for example the RPC was unreachable). | `Invalid Hash` |
 
-```console
-python3 mock-webhook-request.py http://localhost:1276/webhook
-```
+The message format is fixed: Hash Status is only ✅ or ❌. The reason for each result is written to the log at
+`INFO` level, for example `Signature check for 0x…: invalid (Smart contract: Contract wallet rejected the signature (EIP-1271))`.
 
-`mock-webhook-request.py` will send a single request to the Discordata webhook
-URL and then exit.
+## Smart contract wallets (Safe)
+
+A Safe has no private key. Its owners sign a wrapped version of the message, and the Safe contract decides
+whether those signatures are enough (EIP-1271 `isValidSignature`). A plain signature check can never pass for a
+Safe, so Discordata asks the contract over `ETH_RPC_URL`. `CONTRACT_WALLET_POLICY` sets the rule:
+
+| Policy | ✅ when | Use it if |
+| --- | --- | --- |
+| `strict` (default) | The Safe accepts the signature (its threshold is met). | You want the same rule wallets, dapps and Etherscan use. |
+| `any_owner` | The Safe accepts it, or any one owner signed. | One owner's signature is enough proof of control for you. |
+| `single_owner` | The Safe accepts it and its threshold is 1. | You only want Safes that one person fully controls. |
+
+Everything else is ❌, including when `ETH_RPC_URL` is unreachable.
+
+Plain wallets (EOAs) are checked offline and are not affected by the policy. Only Ethereum mainnet is checked.
+
