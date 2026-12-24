@@ -39,6 +39,18 @@ PROGRAM_PARTICIPATION_LOOKUP = {
     "otherParticipant": "Other"
 }
 
+
+def optional_int(value):
+    """Parse a whole number, treating a blank value as "not set"."""
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be a whole number or blank, not '{value}'") from None
+
+
 app = Flask(__name__)
 Talisman(app)  # Adds HTTPS and security headers
 
@@ -67,11 +79,19 @@ parser.add_argument('--contract-wallet-policy', type=str,
                          f'or {signature_verification.DEFAULT_POLICY}). See README.')
 parser.add_argument('--acceptable-risk-score', type=int, default=os.environ.get('ACCEPTABLE_RISK_SCORE', 20),
                     help='Minimum address risk score required')
+parser.add_argument('--medium-risk-score', type=optional_int, default=os.environ.get('MEDIUM_RISK_SCORE', ''),
+                    help='Maximum address risk score shown as medium risk. Scores above the acceptable risk score, '
+                         'up to and including this value, are medium. Leave blank for no medium level '
+                         '(default: from MEDIUM_RISK_SCORE env var or blank)')
 parser.add_argument('--polling-max-retries', type=int, default=os.environ.get('POLLING_MAX_RETRIES', 10),
                     help='Maximum number of polling requests for address score before quitting')
 parser.add_argument('--polling-delay', type=int, default=os.environ.get('POLLING_DELAY', 5),
                     help='Number of seconds between polling retries')
 args = parser.parse_args()
+
+if args.medium_risk_score is not None and args.medium_risk_score < args.acceptable_risk_score:
+    parser.error(f"MEDIUM_RISK_SCORE ({args.medium_risk_score}) must not be lower than "
+                 f"ACCEPTABLE_RISK_SCORE ({args.acceptable_risk_score}). Leave it blank for no medium level.")
 
 # Use command-line arguments or environment variables for configurations
 host = args.host
@@ -87,6 +107,7 @@ contract_wallet_policy = signature_verification.normalise_policy(args.contract_w
 polling_max_retries = args.polling_max_retries
 polling_delay = args.polling_delay
 acceptable_risk_score = args.acceptable_risk_score
+medium_risk_score = args.medium_risk_score  # None means there is no medium level
 
 # Configure logging
 logging.basicConfig(level=log_level)
@@ -243,9 +264,10 @@ def process_webhook_data(applicant_id, data):
                     )
 
                 if is_valid_signature:
+                    # The tag means the applicant proved they own the wallet, whatever its risk score. It is added
+                    # before the score lookup so that a failed lookup cannot lose it.
+                    add_custom_tags(applicant_id, ['Verified Wallet'])
                     address_score = get_address_score(applicant_id, wallet_address)
-                    if address_score is not None and address_score <= acceptable_risk_score:
-                        add_custom_tags(applicant_id, ['Verified Wallet'])
                 else:
                     add_custom_tags(applicant_id, ['Invalid Hash'])
                     address_score = None
@@ -421,6 +443,8 @@ def format_message(applicant_id, event_type, screening_status, wallet_address, i
     if screening_status == "GREEN" and address_score is not None:
         if address_score <= acceptable_risk_score:
             message += ":green_circle:\n"
+        elif medium_risk_score is not None and address_score <= medium_risk_score:
+            message += ":yellow_circle:\n"
         else:
             message += ":red_circle:\n"
     else:

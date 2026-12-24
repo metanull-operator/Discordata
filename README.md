@@ -69,6 +69,7 @@ Two additional environment variables may be set to modify default behaviors:
 - `ETH_RPC_URL` - Ethereum mainnet JSON-RPC URL, for example your own execution client (`http://127.0.0.1:8545`). Needed to check signatures from smart contract wallets such as Safe. Without it, only plain wallet (EOA) signatures can pass, and every smart contract wallet shows ❌.
 - `CONTRACT_WALLET_POLICY` - How smart contract wallet signatures are judged. One of `strict`, `any_owner` or `single_owner`. Defaults to `strict`. See [Smart contract wallets](#smart-contract-wallets-safe).
 - `ACCEPTABLE_RISK_SCORE` - The maximum risk score allowed to pass the Ethereum address risk review. All scores less than or equal to this value pass the review. Defaults to `20`.
+- `MEDIUM_RISK_SCORE` - The maximum risk score shown as medium risk (🟡). See [Risk Score](#risk-score). Defaults to blank, which means there is no medium level.
 - `POLLING_MAX_RETRIES` - Maximum number of attempts to retrieve the Ethereum address risk score. Defaults to `10`.
 - `POLLING_DELAY` - The number of seconds between attempts to retrieve the Ethereum address risk score. Defaults to  `5`.
 
@@ -133,11 +134,28 @@ When a review is GREEN, the Discord message shows whether the applicant's wallet
 
 | Hash Status | Meaning | Sumsub tag |
 | --- | --- | --- |
-| ✅ | Signature is valid. The wallet risk score is then requested. | `Verified Wallet` if the risk score is at or below `ACCEPTABLE_RISK_SCORE` |
+| ✅ | Signature is valid. The wallet risk score is then requested. | `Verified Wallet`, whatever the risk score |
 | ❌ | Signature is not valid, there was no signature to check, or it could not be confirmed (for example the RPC was unreachable). | `Invalid Hash` |
 
 The message format is fixed: Hash Status is only ✅ or ❌. The reason for each result is written to the log at
 `INFO` level, for example `Signature check for 0x…: invalid (Smart contract: Contract wallet rejected the signature (EIP-1271))`.
+
+## Risk Score
+
+When the signature is valid, the Discord message shows a circle for the wallet's Sumsub risk score. With
+`ACCEPTABLE_RISK_SCORE=20` and `MEDIUM_RISK_SCORE=69`:
+
+| Score | Circle |
+| --- | --- |
+| 20 or lower | 🟢 |
+| Above 20, up to 69 | 🟡 |
+| Above 69 | 🔴 |
+
+The score does not affect Sumsub tags. `Verified Wallet` means only that the applicant proved they own the wallet, so
+a high-risk wallet gets it too.
+
+To use only 🟢 and 🔴, leave `MEDIUM_RISK_SCORE` blank or set it to the same value as `ACCEPTABLE_RISK_SCORE`. Both
+settings are whole numbers. The app does not start if `MEDIUM_RISK_SCORE` is lower than `ACCEPTABLE_RISK_SCORE`.
 
 ## Smart contract wallets (Safe)
 
