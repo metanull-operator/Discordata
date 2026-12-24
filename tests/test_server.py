@@ -10,7 +10,7 @@ from gunicorn.app.base import BaseApplication
 SCRIPT = Path(__file__).resolve().parent.parent / "discordata.py"
 ENV_VARS = ["HOST", "PORT", "CERT_PATH", "KEY_PATH", "WORKERS", "THREADS", "LOG_LEVEL"]
 SETTINGS = ["log_level", "LOG_LEVEL", "signature_message", "eth_rpc_url", "contract_wallet_policy",
-            "acceptable_risk_score", "polling_max_retries", "polling_delay"]
+            "acceptable_risk_score", "medium_risk_score", "polling_max_retries", "polling_delay"]
 
 
 @pytest.fixture
@@ -102,13 +102,20 @@ def test_command_line_overrides_hash_status_settings(app_module, clean_env, rest
     clean_env.setattr("sys.argv", [
         "discordata.py", "--signature-message", "msg", "--eth-rpc-url", "http://node:8545",
         "--contract-wallet-policy", "Any_Owner", "--acceptable-risk-score", "40",
-        "--polling-max-retries", "2", "--polling-delay", "1", "--log-level", "ERROR",
+        "--polling-max-retries", "2", "--polling-delay", "1", "--log-level", "ERROR", "--medium-risk-score", "60",
     ])
     app_module.apply_args(app_module.parse_args())
     assert (app_module.signature_message, app_module.eth_rpc_url, app_module.contract_wallet_policy) == (
         "msg", "http://node:8545", "any_owner")
     assert (app_module.acceptable_risk_score, app_module.polling_max_retries, app_module.polling_delay) == (40, 2, 1)
     assert app_module.LOG_LEVEL == "ERROR"
+    assert app_module.medium_risk_score == 60
+
+
+def test_command_line_rejects_medium_below_acceptable(app_module, clean_env, restore_settings):
+    clean_env.setattr("sys.argv", ["discordata.py", "--acceptable-risk-score", "30", "--medium-risk-score", "10"])
+    with pytest.raises(ValueError, match="must not be lower than"):
+        app_module.apply_args(app_module.parse_args())
 
 
 def test_command_line_rejects_unknown_policy(app_module, clean_env, restore_settings):

@@ -53,11 +53,29 @@ def test_valid_eoa_signature(app_module, world, reviewed_green, eoa):
     assert "Risk Score: 5" in message
 
 
-def test_high_risk_score_gets_no_verified_tag(app_module, world, reviewed_green):
+def test_high_risk_score_still_gets_the_verified_tag(app_module, world, reviewed_green):
     world["score"] = 21
     run(app_module, reviewed_green)
-    assert world["tags"] == []
+    assert world["tags"] == ["Verified Wallet"]
     assert ":red_circle:" in world["discord"][0]
+
+
+@pytest.mark.parametrize(("medium", "score", "circle"), [
+    (None, 20, "green"), (None, 21, "red"), (None, 69, "red"), (None, 70, "red"),
+    (69, 0, "green"), (69, 20, "green"), (69, 21, "yellow"), (69, 69, "yellow"), (69, 70, "red"), (69, 100, "red"),
+    (20, 20, "green"), (20, 21, "red"), (20, 69, "red"), (20, 70, "red"),
+])
+def test_risk_levels(app_module, monkeypatch, world, reviewed_green, medium, score, circle):
+    """Blank, or the same as the acceptable score (20), gives two levels. The tag does not depend on the level."""
+    monkeypatch.setattr(app_module, "medium_risk_score", medium)
+    world["score"] = score
+    run(app_module, reviewed_green)
+
+    (message,) = world["discord"]
+    assert f"**Risk Score:**        :{circle}_circle:\n" in message
+    assert message.count("_circle:") == 1
+    assert f"Risk Score: {score}\n" in message
+    assert world["tags"] == ["Verified Wallet"]
 
 
 def test_missing_risk_score_still_sends_the_message(app_module, world, reviewed_green):
@@ -65,7 +83,16 @@ def test_missing_risk_score_still_sends_the_message(app_module, world, reviewed_
     world["score"] = None
     run(app_module, reviewed_green)
     assert len(world["discord"]) == 1
-    assert world["tags"] == []
+    assert world["tags"] == ["Verified Wallet"]
+
+
+def test_failed_score_lookup_keeps_the_verified_tag(app_module, world, reviewed_green, monkeypatch):
+    def boom(applicant_id, wallet_address):
+        raise RuntimeError("score lookup down")
+
+    monkeypatch.setattr(app_module, "get_address_score", boom)
+    run(app_module, reviewed_green)
+    assert world["tags"] == ["Verified Wallet"]
 
 
 def test_invalid_signature_is_tagged_and_not_scored(app_module, world, reviewed_green, eoa):

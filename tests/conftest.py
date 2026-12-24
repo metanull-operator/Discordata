@@ -56,6 +56,7 @@ def app_module(monkeypatch):
     monkeypatch.setattr(discordata, "eth_rpc_url", None)
     monkeypatch.setattr(discordata, "contract_wallet_policy", "strict")
     monkeypatch.setattr(discordata, "acceptable_risk_score", 20)
+    monkeypatch.setattr(discordata, "medium_risk_score", None)
     discordata.app.config.update(TESTING=True)
     return discordata
 

@@ -41,6 +41,18 @@ PROGRAM_PARTICIPATION_LOOKUP = {
     "otherParticipant": "Other"
 }
 
+
+def optional_int(value):
+    """Parse a whole number, treating a blank value as "not set"."""
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be a whole number or blank, not '{value}'") from None
+
+
 app = Flask(__name__)
 Talisman(app)  # Adds HTTPS and security headers
 
@@ -57,6 +69,17 @@ contract_wallet_policy = signature_verification.normalise_policy(
 acceptable_risk_score = int(os.environ.get('ACCEPTABLE_RISK_SCORE', 20))
 polling_max_retries = int(os.environ.get('POLLING_MAX_RETRIES', 10))
 polling_delay = int(os.environ.get('POLLING_DELAY', 5))
+medium_risk_score = optional_int(os.environ.get('MEDIUM_RISK_SCORE', ''))  # None means there is no medium level
+
+
+def check_medium_risk_score(medium, acceptable):
+    """Stop startup if the medium level sits below the acceptable level."""
+    if medium is not None and medium < acceptable:
+        raise ValueError(f"MEDIUM_RISK_SCORE ({medium}) must not be lower than "
+                         f"ACCEPTABLE_RISK_SCORE ({acceptable}). Leave it blank for no medium level.")
+
+
+check_medium_risk_score(medium_risk_score, acceptable_risk_score)
 
 # Configure logging
 logging.basicConfig(level=log_level)
@@ -213,9 +236,10 @@ def process_webhook_data(applicant_id, data):
                     )
 
                 if is_valid_signature:
+                    # The tag means the applicant proved they own the wallet, whatever its risk score. It is added
+                    # before the score lookup so that a failed lookup cannot lose it.
+                    add_custom_tags(applicant_id, ['Verified Wallet'])
                     address_score = get_address_score(applicant_id, wallet_address)
-                    if address_score is not None and address_score <= acceptable_risk_score:
-                        add_custom_tags(applicant_id, ['Verified Wallet'])
                 else:
                     add_custom_tags(applicant_id, ['Invalid Hash'])
                     address_score = None
@@ -394,6 +418,8 @@ def format_message(applicant_id, event_type, screening_status, wallet_address, i
     if screening_status == "GREEN" and address_score is not None:
         if address_score <= acceptable_risk_score:
             message += ":green_circle:\n"
+        elif medium_risk_score is not None and address_score <= medium_risk_score:
+            message += ":yellow_circle:\n"
         else:
             message += ":red_circle:\n"
     else:
@@ -556,6 +582,11 @@ def parse_args():
                              f'or {signature_verification.DEFAULT_POLICY}). See README.')
     parser.add_argument('--acceptable-risk-score', type=int, default=acceptable_risk_score,
                         help='Minimum address risk score required')
+    parser.add_argument('--medium-risk-score', type=optional_int,
+                        default='' if medium_risk_score is None else str(medium_risk_score),
+                        help='Maximum address risk score shown as medium risk. Scores above the acceptable risk score, '
+                             'up to and including this value, are medium. Leave blank for no medium level '
+                             '(default: from MEDIUM_RISK_SCORE env var or blank)')
     parser.add_argument('--polling-max-retries', type=int, default=polling_max_retries,
                         help='Maximum number of polling requests for address score before quitting')
     parser.add_argument('--polling-delay', type=int, default=polling_delay,
@@ -566,12 +597,14 @@ def parse_args():
 def apply_args(args):
     """Apply command-line overrides to the settings read from the environment at import."""
     global log_level, LOG_LEVEL, signature_message, eth_rpc_url, contract_wallet_policy
-    global acceptable_risk_score, polling_max_retries, polling_delay
+    global acceptable_risk_score, medium_risk_score, polling_max_retries, polling_delay
+    check_medium_risk_score(args.medium_risk_score, args.acceptable_risk_score)
     log_level = LOG_LEVEL = args.log_level
     signature_message = args.signature_message
     eth_rpc_url = args.eth_rpc_url
     contract_wallet_policy = signature_verification.normalise_policy(args.contract_wallet_policy)
     acceptable_risk_score = args.acceptable_risk_score
+    medium_risk_score = args.medium_risk_score
     polling_max_retries = args.polling_max_retries
     polling_delay = args.polling_delay
     logging.getLogger().setLevel(log_level)
